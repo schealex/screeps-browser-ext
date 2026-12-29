@@ -48,6 +48,7 @@
     const MAX_TRIES = 3; // Steam sometimes leaves the data out of a page
     const RETRY_MS = 5 * 60 * 1000;
     const TIMEOUT_MS = 20 * 1000;
+    const SYNC_MS = 200;
     const ITEM_NAME = /^[A-Z]-\d{5}(:[A-Z]{2}:[A-Z])?$/;
 
     /** @type {Map<string, Entry | null>} what we know from storage */
@@ -71,6 +72,8 @@
     let scheduled = false;
     /** @type {ReturnType<typeof setTimeout> | undefined} */
     let timer;
+    /** @type {ReturnType<typeof setTimeout> | undefined} next retry or cache expiry */
+    let wakeTimer;
 
     /** The inventory and its sub pages, e.g. `#!/inventory?type=wallGraffiti` */
     function onInventory() {
@@ -184,8 +187,12 @@
                 resolve({ status, text });
             };
             const fail = () => finish(0);
-            // Own watchdog: `timeout` isn't reliable for anonymous requests.
-            const watchdog = setTimeout(fail, TIMEOUT_MS);
+            // Own watchdog: `timeout` isn't reliable for anonymous requests. Abort before the slot
+            // is freed, so a slow request doesn't keep running next to its replacement.
+            const watchdog = setTimeout(() => {
+                handle?.abort?.();
+                fail();
+            }, TIMEOUT_MS);
             const details = {
                 method: /** @type {"GET"} */ ("GET"),
                 url: `https://steamcommunity.com/market/listings/${APP_ID}/${encodeURIComponent(name)}`,
@@ -195,7 +202,10 @@
                 onerror: fail,
                 onabort: fail,
             };
-            GM.xmlHttpRequest(details);
+            // Tampermonkey and Violentmonkey return a promise with `abort()`, the typings say `void`.
+            const handle = /** @type {{ abort?: () => void, catch?: (f: () => void) => void } | undefined} */ (
+                /** @type {unknown} */ (GM.xmlHttpRequest(details)));
+            handle?.catch?.(() => {}); // the callbacks above already deal with failures
         });
     }
 
@@ -259,6 +269,28 @@
         scheduleRender();
     }
 
+    /**
+     * Take a slot of the request budget. The lock is shared by all tabs, so two of them
+     * can't both take the last one.
+     *
+     * @param {number} max how many requests the window may hold, including this one
+     * @returns {Promise<number>} 0 if the slot is taken, else how long to wait
+     */
+    async function reserve(max) {
+        return await navigator.locks.request("inventory-prices", async () => {
+            /** @type {number[]} */
+            const recent = (await read("requests", [])).filter((/** @type {number} */ t) => Date.now() - t < WINDOW_MS);
+            blockedUntil = Math.max(blockedUntil, await read("blockedUntil", 0));
+            let wait = blockedUntil - Date.now();
+            if (wait <= 0 && recent.length >= max) wait = recent[recent.length - max] + WINDOW_MS - Date.now();
+            if (wait > 0) return wait;
+            await write("requests", [...recent, Date.now()]);
+            // other tabs see the new value a moment later, so keep the lock until then
+            await new Promise((done) => setTimeout(done, SYNC_MS));
+            return 0;
+        });
+    }
+
     /** Start as many requests as the limits allow. */
     async function pump() {
         if (pumping) return;
@@ -281,19 +313,13 @@
                     continue;
                 }
 
-                /** @type {number[]} */
-                const recent = (await read("requests", [])).filter((/** @type {number} */ t) => Date.now() - t < WINDOW_MS);
-                blockedUntil = Math.max(blockedUntil, await read("blockedUntil", 0));
-                const max = queue === stale ? STALE_MAX : WINDOW_MAX;
-                let wait = blockedUntil - Date.now();
-                if (wait <= 0 && recent.length >= max) wait = recent[recent.length - max] + WINDOW_MS - Date.now();
+                const wait = await reserve(queue === stale ? STALE_MAX : WINDOW_MAX);
                 if (wait > 0) {
                     timer = setTimeout(scheduleRender, wait + 100);
                     break;
                 }
 
                 queue.splice(queue.indexOf(name), 1);
-                await write("requests", [...recent, Date.now()]);
                 void fetchItem(name);
             }
         } finally {
@@ -359,6 +385,7 @@
     function render() {
         if (!onInventory()) return;
 
+        let due = Infinity;
         for (const tile of document.querySelectorAll("app-decoration-tile")) {
             const name = tile.querySelector(".__name")?.textContent?.trim();
             let tag = /** @type {HTMLElement | null} */ (tile.querySelector(":scope > .inventory-price"));
@@ -395,7 +422,13 @@
                 }));
             }
             if (tag.title !== title) tag.title = title;
+            if (!pending.has(name)) {
+                due = Math.min(due, Math.max(entry ? entry.checked + FRESH_MS : 0, (failed.get(name) || 0) + RETRY_MS));
+            }
         }
+        // an idle page sees no DOM changes, so schedule the next retry or refresh ourselves
+        clearTimeout(wakeTimer);
+        if (due !== Infinity) wakeTimer = setTimeout(scheduleRender, Math.max(due - Date.now(), 0) + 100);
         void pump();
     }
 
@@ -443,6 +476,7 @@
             } else {
                 observer.disconnect();
                 clearTimeout(timer);
+                clearTimeout(wakeTimer);
             }
         };
         // onHashChange only reports later changes if another script registered first, so check once now.
