@@ -72,6 +72,11 @@
     /** @type {ReturnType<typeof setTimeout> | undefined} */
     let timer;
 
+    /** The inventory and its sub pages, e.g. `#!/inventory?type=wallGraffiti` */
+    function onInventory() {
+        return /^#!\/inventory([/?]|$)/.test(window.location.hash);
+    }
+
     /**
      * Values are stored as JSON strings, which every userscript manager supports.
      *
@@ -260,7 +265,7 @@
         pumping = true;
         clearTimeout(timer);
         try {
-            while (active < PARALLEL) {
+            while (active < PARALLEL && onInventory()) {
                 const queue = missing.length ? missing : stale;
                 if (!queue.length) break;
                 const name = queue[0];
@@ -352,7 +357,7 @@
     }
 
     function render() {
-        if (!window.location.hash.startsWith("#!/inventory")) return;
+        if (!onInventory()) return;
 
         for (const tile of document.querySelectorAll("app-decoration-tile")) {
             const name = tile.querySelector(".__name")?.textContent?.trim();
@@ -369,6 +374,7 @@
             if (!tag) {
                 tag = document.createElement("div");
                 tag.className = "inventory-price";
+                tile.classList.add("inventory-price-tile");
                 tile.append(tag);
             }
             const { lines, title } = describe(name, entry);
@@ -404,7 +410,7 @@
 
     ScreepsAdapter.ready(async () => {
         DomHelper.addStyle(`
-            app-decoration-tile { position: relative; container-type: inline-size; }
+            .inventory-price-tile { position: relative; container-type: inline-size; }
             .inventory-price {
                 position: absolute; top: 6px; right: 6px; z-index: 2;
                 display: flex; flex-direction: column; align-items: flex-end; gap: 3px;
@@ -428,8 +434,19 @@
         `);
 
         blockedUntil = await read("blockedUntil", 0);
-        new MutationObserver(scheduleRender).observe(document.body, { childList: true, subtree: true, characterData: true });
-        ScreepsAdapter.onHashChange(scheduleRender);
-        scheduleRender();
+        // Userscript headers can't match on the part after the #, so only watch the page while it shows the inventory.
+        const observer = new MutationObserver(scheduleRender);
+        const watchPage = () => {
+            if (onInventory()) {
+                observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+                scheduleRender();
+            } else {
+                observer.disconnect();
+                clearTimeout(timer);
+            }
+        };
+        // onHashChange only reports later changes if another script registered first, so check once now.
+        ScreepsAdapter.onHashChange(watchPage);
+        watchPage();
     });
 })();
